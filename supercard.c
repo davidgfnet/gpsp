@@ -1,5 +1,7 @@
 // Supercard SD/Lite and SuperChis emulation (quick & dirty, for firmware
 // development). Selected via GPSP_SUPERCARD=chis|sd|lite|none (default chis).
+// SD card image: GPSP_SDCARD (default sdcard.img), writes are only persisted
+// if GPSP_SDCARD_PERSIST=1.
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -36,6 +38,10 @@ static bool map_sdram, write_en, media_en;
 static u32 sram_bank;
 static u8 nor_map[8];
 static u16 modeq[2];
+
+// SD card image
+static u8 *sdcardmap;
+static u64 sdcardsize;
 
 static void sc_remap(void);
 
@@ -188,12 +194,307 @@ static void cpld_write(u16 value) {
   if (!unlocked)
     return;
 
-  map_sdram = value & 0x1;
-  media_en  = value & 0x2;
-  write_en  = value & 0x4;
-  sram_bank = (value & 0x4) ? 1 : 0;
+  switch (model->type) {
+  case SC_CHIS:
+    if ((value >> 8) == 0) {
+      // Upper nibble masks out bits that should not be updated
+      if (!(value & 0x80))
+        sram_bank = (value & 0x8) ? 1 : 0;
+      if (!(value & 0x40))
+        write_en = value & 0x4;
+      if (!(value & 0x20))
+        media_en = value & 0x2;
+      if (!(value & 0x10))
+        map_sdram = value & 0x1;
+    }
+    else if ((value >> 8) == 1) {
+      // NOR mapping: 8 entries (4MiB blocks), pushed as a queue
+      memmove(&nor_map[0], &nor_map[1], 7);
+      nor_map[7] = value & 0x1F;
+    }
+    break;
+  case SC_LITE:
+    if (value >> 8)
+      return;     // Ignore extended Lite modes
+    /* fallthrough */
+  case SC_SD:
+    map_sdram = value & 0x1;
+    media_en  = value & 0x2;
+    write_en  = value & 0x4;
+    sram_bank = (value & 0x4) ? 1 : 0;   // Bit 2 doubles as SRAM bank
+    break;
+  };
 
   sc_remap();
+}
+
+/* SD card (native SD bus, bit-banged through the CPLD) */
+
+enum SDstate {
+  ScanCmd = 0,
+  ReadCmd = 1,
+  WriteResp = 2,
+};
+
+enum SDBlkstate {
+  SDBusy = 0,           // Make it seem busy (return 0x100)
+  SDDataRead,           // Feeding data and clocking
+  SDWaitData,           // Wait for write data
+  SDDataWrite,          // Getting data and clocking
+  SDDataWriteToken,     // Return 8 bit token
+};
+
+static enum SDstate sdst;
+static enum SDBlkstate blkstate;
+static u32 cmdbits, sdrespsz, clkcnt, bytesread, nibcnt, tokenbits;
+static u8 sdcmd[6], sdresp[32], wrbyte;
+static u64 foffset;
+
+#define SD_DATA0    0x100
+
+static u8 sd_byte(u64 off) {
+  return off < sdcardsize ? sdcardmap[off] : 0xFF;
+}
+
+static void sd_resp(unsigned bytes, const u8 *data) {
+  // Response bits are sent MSB first, starting from the last byte
+  for (unsigned i = 0; i < bytes; i++)
+    sdresp[i] = data[bytes - 1 - i];
+  sdrespsz = bytes * 8;
+  sdst = WriteResp;
+}
+
+static void sd_command(void) {
+  u32 arg = (sdcmd[1] << 24) | (sdcmd[2] << 16) | (sdcmd[3] << 8) | sdcmd[4];
+  u32 cmd = sdcmd[0] & 0x3F;
+
+  switch (cmd) {
+  case 0:    // Reset
+    sd_resp(1, (u8[]){ 0x01 });
+    break;
+  case 8:    // SDCv2 detection, echo pattern + voltage
+    sd_resp(5, (u8[]){ 0x08, 0x00, 0x00, 0x01, sdcmd[4] });
+    break;
+  case 55:   // App specific command
+    sd_resp(6, (u8[]){ 55, 0, 0, 0, 0, 0xFF });
+    break;
+  case 41:   // OCR: ready + SDHC
+  case 58:
+    sd_resp(6, (u8[]){ 0x3F, 0xC0, 0, 0, 0, 0xFF });
+    break;
+  case 2: {  // CID
+    u8 cid[17] = { 0x3F };
+    cid[16] = 0xFF;
+    sd_resp(17, cid);
+    break;
+  }
+  case 3:    // RCA
+    sd_resp(6, (u8[]){ 3, 0x12, 0x34, 0, 0, 0xFF });
+    break;
+  case 9:    // CSD (v2, SDHC)
+    sd_resp(6, (u8[]){ 0x3F, 1 << 6, 0, 0, 0, 0xFF });
+    break;
+  case 13:   // Status: tran state + ready
+    sd_resp(6, (u8[]){ 13, 0, 0, 0x09, 0, 0 });
+    break;
+  case 17:   // Block reads (SDHC addressing)
+  case 18:
+    sd_resp(1, (u8[]){ 0 });
+    foffset = 512ULL * arg;
+    blkstate = SDBusy;
+    bytesread = clkcnt = 0;
+    break;
+  case 24:   // Block writes
+  case 25:
+    sd_resp(1, (u8[]){ 0 });
+    foffset = 512ULL * arg;
+    blkstate = SDWaitData;
+    bytesread = clkcnt = 0;
+    break;
+  default:   // 6, 7, 12, 16, 23...
+    sd_resp(1, (u8[]){ 0 });
+    break;
+  };
+}
+
+static void sd_cmd_write(u16 value) {
+  u32 bit = (value >> 7) & 1;
+  if (sdst == ScanCmd) {
+    if (!bit) {
+      memset(sdcmd, 0, sizeof(sdcmd));
+      sdst = ReadCmd;
+      cmdbits = 1;
+    }
+  }
+  else if (sdst == ReadCmd) {
+    sdcmd[cmdbits >> 3] |= bit << (7 - (cmdbits & 7));
+    if (++cmdbits == 48)
+      sd_command();
+  }
+}
+
+static u16 sd_cmd_read(void) {
+  if (sdst == WriteResp) {
+    if (sdrespsz) {
+      sdrespsz--;
+      return (sdresp[sdrespsz >> 3] >> (sdrespsz & 7)) & 1;
+    }
+    sdst = ScanCmd;
+  }
+  return 1;
+}
+
+static void sd_clock(unsigned c) {
+  while (c--) {
+    switch (blkstate) {
+    case SDBusy:
+      if (++clkcnt > 32) {
+        clkcnt = 0;
+        blkstate = SDDataRead;
+      }
+      break;
+    case SDDataRead:
+      if (bytesread >= 512) {
+        clkcnt = bytesread = 0;
+        blkstate = SDBusy;
+      }
+      else if (++clkcnt >= 2) {
+        foffset++;
+        clkcnt -= 2;
+        bytesread++;
+      }
+      break;
+    case SDDataWriteToken:
+      tokenbits <<= 1;
+      if (++clkcnt > 8) {
+        blkstate = SDWaitData;    // Ready for the next block
+        bytesread = 0;
+      }
+      break;
+    default:
+      break;
+    };
+  }
+}
+
+// DAT lines, as a 16 bit shift register (4 bits per clock)
+static u16 sd_data_read(void) {
+  sd_clock(1);
+
+  if (blkstate == SDDataWriteToken)
+    return tokenbits & SD_DATA0;
+  if (blkstate == SDBusy && clkcnt == 32)
+    return 0x0;   // Start bit
+  if (blkstate != SDDataRead)
+    return 0xF00;
+
+  return (sd_byte(foffset) << 8) | sd_byte(foffset ? foffset - 1 : 0);
+}
+
+// Data is written one nibble at a time (DAT3-0)
+static void sd_data_nibble(u8 n) {
+  if (blkstate == SDWaitData) {
+    if (n == 0) {     // Start bit
+      blkstate = SDDataWrite;
+      nibcnt = 0;
+    }
+  }
+  else if (blkstate == SDDataWrite) {
+    if (nibcnt == (512 + 8) * 2) {    // Data + CRC, end bit follows
+      blkstate = SDDataWriteToken;
+      tokenbits = 0xEB;      // 111.0.010.1 (data accepted)
+      clkcnt = 0;
+      return;
+    }
+    if (nibcnt < 512 * 2) {
+      if (nibcnt & 1) {
+        if (foffset < sdcardsize)
+          sdcardmap[foffset] = wrbyte | n;
+        foffset++;
+      }
+      else
+        wrbyte = n << 4;
+    }
+    nibcnt++;
+  }
+  else if (blkstate == SDDataWriteToken) {
+    clkcnt++;
+    tokenbits <<= 1;
+  }
+}
+
+static void sd_data_byte(u8 b) {
+  sd_data_nibble(b >> 4);
+  sd_data_nibble(b & 0xF);
+}
+
+static void sd_data_write(u32 value, unsigned size) {
+  if (size == 32) {
+    if (model->type == SC_LITE) {
+      // Each halfword clocks one nibble (D7-4)
+      sd_data_nibble((value >> 4) & 0xF);
+      sd_data_nibble((value >> 20) & 0xF);
+    }
+    else
+      sd_data_byte(value);    // A full byte per 32 bit write
+  }
+  else
+    sd_data_nibble((value >> 4) & 0xF);
+}
+
+// Lite/Chis 32 bit data port: the CPLD clocks the card for us.
+static u16 lite_port_read(void) {
+  if (blkstate == SDBusy && clkcnt == 32) {
+    sd_clock(1);      // First access after the start bit is a dummy
+    return 0;
+  }
+  if (blkstate != SDDataRead) {
+    sd_clock(4);
+    return 0xFFFF;
+  }
+  u16 ret = sd_byte(foffset) | (sd_byte(foffset + 1) << 8);
+  sd_clock(4);
+  return ret;
+}
+
+static void lite_port_write(u32 value, unsigned size) {
+  for (unsigned i = 0; i < size / 8; i++)
+    sd_data_byte(value >> (i * 8));
+}
+
+static u16 media_read16(u32 a) {
+  switch ((a >> 20) & 0xF) {
+  case 0x0:
+  case 0x1:
+    return sd_data_read();
+  case 0x2:
+    if (model->type != SC_SD)
+      return lite_port_read();
+    break;
+  case 0x8:
+    return sd_cmd_read();
+  };
+  return (a & 2) ? 0xDEAD : 0xDA7A;
+}
+
+static void media_write(u32 a, u32 value, unsigned size) {
+  switch ((a >> 20) & 0xF) {
+  case 0x0:
+    sd_data_write(value, size);
+    break;
+  case 0x1:
+    sd_clock(size == 32 ? 2 : 1);
+    break;
+  case 0x2:
+    if (model->type != SC_SD)
+      lite_port_write(value, size == 8 ? 16 : size);
+    break;
+  case 0x8:
+    sd_cmd_write(value);
+    if (size == 32)
+      sd_cmd_write(value >> 16);
+    break;
+  };
 }
 
 /* Memory access */
@@ -225,6 +526,8 @@ const u8 *sc_rom_header(void) {
 
 static u16 sc_read_16(u32 address) {
   u32 a = address & 0x1FFFFFE;
+  if (media_en && a >= 0x1000000)
+    return media_read16(a);
   if (!map_sdram && flash_query())
     return flash_query_read(a);
   return readaddress16(sc_rom_page(a >> 15), a & 0x7FFF);
@@ -247,6 +550,11 @@ void sc_write(u32 address, u32 value, unsigned size) {
 
   if (a == 0x1FFFFFE && size == 16)
     cpld_write(value);
+
+  if (media_en && a >= 0x1000000) {
+    media_write(a, value, size);
+    return;
+  }
 
   if (!write_en)
     return;
@@ -276,6 +584,9 @@ void sc_reset(void) {
   memset(nor_map, 0, sizeof(nor_map));
   modeq[0] = modeq[1] = 0;
   flst = FlashIdle;
+  sdst = ScanCmd;
+  blkstate = SDBusy;
+  sdrespsz = cmdbits = clkcnt = bytesread = 0;
   sc_remap();
 }
 
@@ -319,6 +630,25 @@ void sc_init(void) {
 
   for (u32 i = 0; i < 512; i++)
     perm_inv[addr_perm(i)] = i;
+
+  // SD card image
+  const char *img = getenv("GPSP_SDCARD");
+  const char *persist = getenv("GPSP_SDCARD_PERSIST");
+  bool shared = persist && atoi(persist);
+  int fd = open(img ? img : "sdcard.img", shared ? O_RDWR : O_RDONLY);
+  struct stat st;
+  if (!sdcardmap && fd >= 0 && !fstat(fd, &st)) {
+    sdcardmap = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE,
+                     shared ? MAP_SHARED : MAP_PRIVATE, fd, 0);
+    if (sdcardmap == MAP_FAILED)
+      sdcardmap = NULL;
+    else
+      sdcardsize = st.st_size;
+  }
+  if (fd >= 0)
+    close(fd);
+  printf("SD card image: %llu bytes%s\n", (unsigned long long)sdcardsize,
+         shared ? " (persistent)" : "");
 
   // CFI info: uniform 64KiB sectors, 256 byte write buffer
   u32 sectors = model->flash_size / (64*1024) - 1;

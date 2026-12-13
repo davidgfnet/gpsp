@@ -443,6 +443,7 @@ static void sd_data_write(u32 value, unsigned size) {
 }
 
 // Lite/Chis 32 bit data port: the CPLD clocks the card for us.
+// Chis only has fast read path (write is lite-only)
 static u16 lite_port_read(void) {
   if (blkstate == SDBusy && clkcnt == 32) {
     sd_clock(1);      // First access after the start bit is a dummy
@@ -486,7 +487,7 @@ static void media_write(u32 a, u32 value, unsigned size) {
     sd_clock(size == 32 ? 2 : 1);
     break;
   case 0x2:
-    if (model->type != SC_SD)
+    if (model->type == SC_LITE)
       lite_port_write(value, size == 8 ? 16 : size);
     break;
   case 0x8:

@@ -9,6 +9,7 @@ SOURCES_CC := $(CORE_DIR)/video.cc \
 
 SOURCES_C := $(CORE_DIR)/main.c \
              $(CORE_DIR)/gba_memory.c \
+             $(CORE_DIR)/supercard.c \
              $(CORE_DIR)/savestate.c \
              $(CORE_DIR)/input.c \
              $(CORE_DIR)/sound.c \

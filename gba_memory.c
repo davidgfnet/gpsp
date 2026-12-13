@@ -19,6 +19,7 @@
 
 #include "common.h"
 #include "streams/file_stream.h"
+#include "supercard.h"
 
 /* Sound */
 #define gbc_sound_tone_control_low(channel, regn)                             \
@@ -430,7 +431,7 @@ u8 read_backup(u32 address)
     backup_type = BACKUP_SRAM;
 
   if(backup_type == BACKUP_SRAM)
-    value = gamepak_backup[address];
+    value = gamepak_backup[address + sc_sram_offset()];
   else if(flash_mode == FLASH_ID_MODE)
   {
     if (flash_bank_cnt == FLASH_SIZE_128KB)
@@ -703,7 +704,9 @@ u32 function_cc read_eeprom(void)
     case 0x0B:                                                                \
     case 0x0C:                                                                \
       /* gamepak ROM */                                                       \
-      if((address & 0x1FFFFFF) >= gamepak_size)                               \
+      if (sc_active)                                                          \
+        value = sc_read##type(address);                                       \
+      else if((address & 0x1FFFFFF) >= gamepak_size)                          \
         value = unmapped_rom_read##type(address);                             \
       else                                                                    \
       {                                                                       \
@@ -812,6 +815,9 @@ cpu_alert_type function_cc write_io_register16(u32 address, u32 value)
   value &= 0xffff;
   switch(ioreg)
   {
+    case REG_DEBUG:
+      printf("Debug message %d\n", value);
+      break;
     case REG_DISPCNT:
       // Changing the lowest 3 bits might require object re-sorting
       reg[OAM_UPDATED] |= ((value & 0x07) != (read_ioreg(REG_DISPCNT) & 0x07));
@@ -997,6 +1003,22 @@ cpu_alert_type function_cc write_io_register8(u32 address, u32 value)
 cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
 {
   address &= 0xfffffc;
+  if ((address >> 1) == REG_DEBUG) {
+    printf("Debug message %08x\n", value);
+    return CPU_ALERT_NONE;
+  }
+  if ((address >> 1) == REG_DEBUGSTR) {
+    printf("Debug str ");
+    while (true) {
+      char t = (char)read_memory8(value++);
+      if (!t) break;
+      printf("%c", t);
+    }
+    printf("\n");
+    fflush(stdout);
+    return CPU_ALERT_NONE;
+  }
+
   // Handle sound FIFO data write
   if (address == 0xA0) {
     sound_timer_queue32(0, value);
@@ -1116,7 +1138,7 @@ void function_cc write_backup(u32 address, u32 value)
       flash_command_position = 0;
     }
     if(backup_type == BACKUP_SRAM)
-      gamepak_backup[0x5555] = value;
+      gamepak_backup[0x5555 + sc_sram_offset()] = value;
   }
   else
 
@@ -1157,7 +1179,7 @@ void function_cc write_backup(u32 address, u32 value)
     if(backup_type == BACKUP_SRAM)
     {
       // Write value to SRAM
-      gamepak_backup[address] = value;
+      gamepak_backup[address + sc_sram_offset()] = value;
     }
   }
 }
@@ -1456,7 +1478,10 @@ void function_cc write_gpio(u32 address, u32 value) {
                                                                               \
     case 0x08:                                                                \
       /* gamepak ROM or RTC */                                                \
-      write_gpio##type();                                                     \
+      if (sc_active)                                                          \
+        sc_write(address, value, type);                                       \
+      else                                                                    \
+        write_gpio##type();                                                   \
       break;                                                                  \
                                                                               \
     case 0x09:                                                                \
@@ -1464,6 +1489,8 @@ void function_cc write_gpio(u32 address, u32 value) {
     case 0x0B:                                                                \
     case 0x0C:                                                                \
       /* gamepak ROM space */                                                 \
+      if (sc_active)                                                          \
+        sc_write(address, value, type);                                       \
       break;                                                                  \
                                                                               \
     case 0x0D:                                                                \
@@ -1746,9 +1773,13 @@ const dma_region_type dma_region_map[17] =
   read_value = readaddress##tfsize(ewram, type##_ptr & 0x3FFFF)               \
 
 #define dma_read_gamepak(type, tfsize)                                        \
-  dma_gamepak_check_region(type);                                             \
-  read_value = readaddress##tfsize(type##_address_block,                      \
-   type##_ptr & 0x7FFF)                                                       \
+  if (sc_active)                                                              \
+    read_value = read_memory##tfsize(type##_ptr);                             \
+  else {                                                                      \
+    dma_gamepak_check_region(type);                                           \
+    read_value = readaddress##tfsize(type##_address_block,                    \
+     type##_ptr & 0x7FFF);                                                    \
+  }                                                                           \
 
 // DMAing from the BIOS/open zone causes previous DMA values to be read
 
@@ -2184,6 +2215,9 @@ static u32 evict_gamepak_page(void)
 
 u8 *load_gamepak_page(u32 physical_index)
 {
+  if (sc_active)
+    return sc_rom_page(physical_index);
+
   if(physical_index >= (gamepak_size >> 15))
     return &gamepak_buffers[0][0];
 
@@ -2213,7 +2247,8 @@ void init_gamepak_buffer(void)
   unsigned i;
   // Try to allocate up to 32 blocks of 1MB each
   gamepak_buffer_count = 0;
-  while (gamepak_buffer_count < ROM_BUFFER_SIZE)
+  sc_init();
+  while (!sc_active && gamepak_buffer_count < ROM_BUFFER_SIZE)
   {
     void *ptr = malloc(gamepak_buffer_blocksize);
     if (!ptr)
@@ -2300,6 +2335,9 @@ void init_memory(void)
   rtc_state = RTC_DISABLED;
   memset(gpio_regs, 0, sizeof(gpio_regs));
   reg[REG_BUS_VALUE] = 0xe129f000;
+
+  if (sc_active)
+    sc_reset();
 }
 
 void memory_term(void)
@@ -2543,11 +2581,12 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
 {
    char game_code[5] = {0,0,0,0,0};
 
-   if (load_gamepak_raw(name))
+   if (sc_active ? sc_load_rom(name) : load_gamepak_raw(name))
       return -1;
 
    // Buffer 0 always has the first 1MB chunk of the ROM
-   memcpy(game_code,  &gamepak_buffers[0][0xAC],  4);
+   memcpy(game_code, sc_active ? &sc_rom_header()[0xAC] :
+                                 &gamepak_buffers[0][0xAC], 4);
 
    idle_loop_target_pc = 0xFFFFFFFF;
    translation_gate_targets = 0;
@@ -2559,6 +2598,10 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
    serial_mode = force_serial;
 
    load_game_config_over(game_code);
+
+   // Supercard carts always have SRAM
+   if (sc_active)
+      backup_type_reset = BACKUP_SRAM;
 
    // Forced RTC / Rumble modes, override the autodetect logic.
    if (force_rtc != FEAT_AUTODETECT)

@@ -13,6 +13,7 @@
 
 #include "../gba_memory.h"
 #include "../gba_cc_lut.h"
+#include "../supercard.h"
 
 #if defined(VITA) && defined(HAVE_DYNAREC)
 #include <psp2/kernel/sysmem.h>
@@ -861,6 +862,10 @@ static void check_variables(bool started_from_load)
 #else
    dynarec_enable = 0;
 #endif
+
+   /* Supercard emulation only works with the interpreter */
+   if (sc_active)
+      dynarec_enable = 0;
 
    if (started_from_load) {
      var.key                = "gpsp_bios";

@@ -1821,6 +1821,9 @@ cpu_alert_type dma_tf_loop##tfsize(                                           \
   switch(src_region_type + dest_region_type * DMA_REGION_COUNT)               \
   {                                                                           \
     default:                                                                  \
+      /* Gamepak writes go through the regular handlers (GPIO, carts...) */   \
+      if (dest_region_type == DMA_REGION_GAMEPAK)                             \
+        dma_tfloop(ext, ext, src_strd, dest_strd, tfsize);                    \
       /* Do nothing (read-only destination or unmapped area...) */            \
       return CPU_ALERT_NONE;                                                  \
                                                                               \

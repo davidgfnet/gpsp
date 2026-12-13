@@ -589,7 +589,7 @@ enum SDstate sdst = ScanCmd;
 u32 cmdbits = 0;
 u8 sdcmd[6] = {0};
 u32 sdrespsz = 0;
-u32 foffset = 0;
+u64 foffset = 0;
 u32 clkcnt = 0;
 u32 bytesread = 0;
 u32 tokenbits = 0;
@@ -914,7 +914,7 @@ void supercard_cmd_write_16(u16 value) {
         sdrespsz = 8;
         sdresp[0] = 0;
         sdst = WriteResp;
-        foffset = 512 * d;
+        foffset = 512ULL * d;
         //printf("\nread card addr %d\n", d);
         blkstate = SDBusy;
         bytesread = 0;
@@ -925,7 +925,7 @@ void supercard_cmd_write_16(u16 value) {
         sdrespsz = 8;
         sdresp[0] = 0;
         sdst = WriteResp;
-        foffset = 512 * d;
+        foffset = 512ULL * d;
         //printf("\nwrite card addr %d\n", d);
         blkstate = SDWaitData;
         bytesread = 0;
@@ -1062,7 +1062,7 @@ u16 supercard_readreg_read() {
     return 0xF00;
 
   {
-    u32 offset = foffset; //(foffset - 1) & ~1;
+    u64 offset = foffset; //(foffset - 1) & ~1;
     //if (foffset > 0) {
     {
 

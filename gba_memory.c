@@ -2914,6 +2914,8 @@ void init_memory(void)
   memset(gpio_regs, 0, sizeof(gpio_regs));
   reg[REG_BUS_VALUE] = 0xe129f000;
 
+  memset(gamepak_buffer_flash_mapping, 0, sizeof(gamepak_buffer_flash_mapping));
+
   // Default to flash, RO, noSD
   gamepak_map_sdram = false;
   supercard_we = false;

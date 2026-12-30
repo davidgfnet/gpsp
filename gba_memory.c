@@ -1733,7 +1733,7 @@ const dma_region_type dma_region_map[17] =
   u8 *type##_address_block = dma_segmented_load_##type();                     \
   if(type##_address_block == NULL)                                            \
   {                                                                           \
-    if((type##_ptr & 0x1FFFFFF) >= gamepak_size)                              \
+    if(!sc_active && (type##_ptr & 0x1FFFFFF) >= gamepak_size)                \
       break;                                                                  \
     type##_address_block = load_gamepak_page(type##_current_region & 0x3FF);  \
   }                                                                           \

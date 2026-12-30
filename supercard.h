@@ -1,8 +1,8 @@
 #ifndef SUPERCARD_H
 #define SUPERCARD_H
 
-// Supercard (SD/Lite) and SuperChis emulation, for firmware development.
-// Selected via GPSP_SUPERCARD=chis|sd|lite|none (default chis).
+// Supercard (SD/Lite/CF) and SuperChis emulation, for firmware development.
+// Selected via GPSP_SUPERCARD=chis|sd|lite|cf|none (default chis).
 
 extern bool sc_active;
 

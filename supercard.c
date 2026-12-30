@@ -1,6 +1,6 @@
-// Supercard SD/Lite and SuperChis emulation (quick & dirty, for firmware
-// development). Selected via GPSP_SUPERCARD=chis|sd|lite|none (default chis).
-// SD card image: GPSP_SDCARD (default sdcard.img), writes are only persisted
+// Supercard SD/Lite/CF and SuperChis emulation (quick & dirty, for firmware
+// development). Selected via GPSP_SUPERCARD=chis|sd|lite|cf|none (default chis).
+// SD/CF card image: GPSP_SDCARD (default sdcard.img), writes are only persisted
 // if GPSP_SDCARD_PERSIST=1.
 
 #include <sys/mman.h>
@@ -11,19 +11,20 @@
 #include "streams/file_stream.h"
 #include "supercard.h"
 
-typedef enum { SC_CHIS, SC_SD, SC_LITE } sc_type;
+typedef enum { SC_CHIS, SC_SD, SC_LITE, SC_CF } sc_type;
 
 typedef struct {
   const char *name;
   sc_type type;
   u32 flash_size;
-  bool addrperm;     // Flash address lines are scrambled (SD)
+  bool addrperm;     // Flash address lines are scrambled (SD/CF)
 } sc_model;
 
 static const sc_model sc_models[] = {
   { "chis", SC_CHIS, 128*1024*1024, false },
   { "sd",   SC_SD,   512*1024,      true  },
   { "lite", SC_LITE, 512*1024,      false },
+  { "cf",   SC_CF,   512*1024,      true  },
 };
 
 #define SDRAM_SIZE   (32*1024*1024)
@@ -218,6 +219,7 @@ static void cpld_write(u16 value) {
       return;     // Ignore extended Lite modes
     /* fallthrough */
   case SC_SD:
+  case SC_CF:
     map_sdram = value & 0x1;
     media_en  = value & 0x2;
     write_en  = value & 0x4;
@@ -463,39 +465,99 @@ static void lite_port_write(u32 value, unsigned size) {
     sd_data_byte(value >> (i * 8));
 }
 
+/* CF card (ATA task file: A17-19 select the register, A23 the control block) */
+
+static u8 cfreg[8];      // Reg 1 holds the error, reg 7 the last command
+static u32 cfcount;      // Bytes left to transfer
+
+static void cf_command(u8 cmd) {
+  u32 lba = cfreg[3] | (cfreg[4] << 8) | (cfreg[5] << 16) | ((cfreg[6] & 0xF) << 24);
+  u32 size = (cfreg[2] ? cfreg[2] : 256) * 512;
+
+  foffset = 512ULL * lba;
+  cfreg[7] = cmd;
+  cfreg[1] = 0;
+  cfcount = 0;
+
+  if ((cmd & 0xFE) != 0x20 && (cmd & 0xFE) != 0x30)   // Read/Write sectors
+    cfreg[1] = 0x04;       // Aborted
+  else if (foffset + size > sdcardsize)
+    cfreg[1] = 0x10;       // Sector not found
+  else
+    cfcount = size;
+}
+
 static u16 media_read16(u32 a) {
-  switch ((a >> 20) & 0xF) {
-  case 0x0:
-  case 0x1:
-    return sd_data_read();
-  case 0x2:
-    if (model->type != SC_SD)
-      return lite_port_read();
-    break;
-  case 0x8:
-    return sd_cmd_read();
-  };
-  return (a & 2) ? 0xDEAD : 0xDA7A;
+  u16 ret = (a & 2) ? 0xDEAD : 0xDA7A;
+
+  if (model->type == SC_CF) {
+    u32 reg = (a >> 17) & 7;
+    if ((a & 0x800000) || reg == 7)    // Status: RDY, DSC, DRQ, ERR
+      ret = 0x50 | (cfcount ? 0x08 : 0) | (cfreg[1] ? 0x01 : 0);
+    else if (reg)
+      ret = cfreg[reg];
+    else if (cfcount) {
+      ret = sdcardmap[foffset] | (sdcardmap[foffset + 1] << 8);
+      foffset += 2;
+      cfcount -= 2;
+    }
+  }
+  else {
+    switch ((a >> 20) & 0xF) {
+    case 0x0:
+    case 0x1:
+      ret = sd_data_read();
+      break;
+    case 0x2:
+      if (model->type != SC_SD)
+        ret = lite_port_read();
+      break;
+    case 0x8:
+      ret = sd_cmd_read();
+      break;
+    };
+  }
+
+  return ret;
 }
 
 static void media_write(u32 a, u32 value, unsigned size) {
-  switch ((a >> 20) & 0xF) {
-  case 0x0:
-    sd_data_write(value, size);
-    break;
-  case 0x1:
-    sd_clock(size == 32 ? 2 : 1);
-    break;
-  case 0x2:
-    if (model->type == SC_LITE)
-      lite_port_write(value, size == 8 ? 16 : size);
-    break;
-  case 0x8:
-    sd_cmd_write(value);
-    if (size == 32)
-      sd_cmd_write(value >> 16);
-    break;
-  };
+  if (model->type == SC_CF) {
+    u32 reg = (a >> 17) & 7;
+    if (a & 0x800000) {
+      if (reg == 6 && (value & 0x04))      // Device control: soft reset
+        cfcount = cfreg[1] = 0;
+    }
+    else if (reg == 7)
+      cf_command(value);
+    else if (reg > 1)
+      cfreg[reg] = value;
+    else if (!reg && (cfreg[7] & 0xFE) == 0x30) {
+      for (unsigned i = 0; i < size && cfcount; i += 16, cfcount -= 2) {
+        sdcardmap[foffset++] = value >> i;
+        sdcardmap[foffset++] = value >> (i + 8);
+      }
+    }
+  }
+  else {
+    switch ((a >> 20) & 0xF) {
+    case 0x0:
+      sd_data_write(value, size);
+      break;
+    case 0x1:
+      sd_clock(size == 32 ? 2 : 1);
+      break;
+    case 0x2:
+      if (model->type == SC_LITE)
+        lite_port_write(value, size == 8 ? 16 : size);
+      break;
+    case 0x8:
+      sd_cmd_write(value);
+      if (size == 32)
+        sd_cmd_write(value >> 16);
+      break;
+    };
+  }
 }
 
 /* Memory access */
@@ -543,7 +605,8 @@ u32 sc_read16(u32 address) {
 }
 
 u32 sc_read32(u32 address) {
-  return sc_read_16(address) | (sc_read_16(address + 2) << 16);
+  u32 low = sc_read_16(address);     // Media reads must happen in order
+  return low | (sc_read_16(address + 2) << 16);
 }
 
 void sc_write(u32 address, u32 value, unsigned size) {
@@ -588,6 +651,7 @@ void sc_reset(void) {
   sdst = ScanCmd;
   blkstate = SDBusy;
   sdrespsz = cmdbits = clkcnt = bytesread = 0;
+  cfcount = cfreg[1] = 0;
   sc_remap();
 }
 

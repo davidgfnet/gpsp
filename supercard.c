@@ -468,23 +468,43 @@ static void lite_port_write(u32 value, unsigned size) {
 /* CF card (ATA task file: A17-19 select the register, A23 the control block) */
 
 static u8 cfreg[8];      // Reg 1 holds the error, reg 7 the last command
+static u8 *cfptr;        // Transfer data pointer
 static u32 cfcount;      // Bytes left to transfer
+static u8 cfid[512];     // Identify data
+
+static void cf_identify(void) {
+  u32 sectors = MIN(sdcardsize / 512, 0x0FFFFFFF);
+  char name[41];
+  snprintf(name, sizeof(name), "%-40s", "gpSP CF card");
+
+  address16(cfid, 0*2)  = eswap16(0x848A);      // CF card signature
+  for (unsigned i = 0; i < 40; i++)
+    cfid[27*2 + (i ^ 1)] = name[i];             // Model name (byte swapped)
+  address16(cfid, 49*2) = eswap16(0x0200);      // LBA supported
+  address32(cfid, 60*2) = eswap32(sectors);     // Addressable sectors
+}
 
 static void cf_command(u8 cmd) {
   u32 lba = cfreg[3] | (cfreg[4] << 8) | (cfreg[5] << 16) | ((cfreg[6] & 0xF) << 24);
   u32 size = (cfreg[2] ? cfreg[2] : 256) * 512;
 
-  foffset = 512ULL * lba;
   cfreg[7] = cmd;
   cfreg[1] = 0;
   cfcount = 0;
 
-  if ((cmd & 0xFE) != 0x20 && (cmd & 0xFE) != 0x30)   // Read/Write sectors
+  if (cmd == 0xEC) {       // Identify
+    cf_identify();
+    cfptr = cfid;
+    cfcount = sizeof(cfid);
+  }
+  else if ((cmd & 0xFE) != 0x20 && (cmd & 0xFE) != 0x30)   // Read/Write sectors
     cfreg[1] = 0x04;       // Aborted
-  else if (foffset + size > sdcardsize)
+  else if (512ULL * lba + size > sdcardsize)
     cfreg[1] = 0x10;       // Sector not found
-  else
+  else {
+    cfptr = &sdcardmap[512ULL * lba];
     cfcount = size;
+  }
 }
 
 static u16 media_read16(u32 a) {
@@ -497,8 +517,8 @@ static u16 media_read16(u32 a) {
     else if (reg)
       ret = cfreg[reg];
     else if (cfcount) {
-      ret = sdcardmap[foffset] | (sdcardmap[foffset + 1] << 8);
-      foffset += 2;
+      ret = cfptr[0] | (cfptr[1] << 8);
+      cfptr += 2;
       cfcount -= 2;
     }
   }
@@ -534,8 +554,8 @@ static void media_write(u32 a, u32 value, unsigned size) {
       cfreg[reg] = value;
     else if (!reg && (cfreg[7] & 0xFE) == 0x30) {
       for (unsigned i = 0; i < size && cfcount; i += 16, cfcount -= 2) {
-        sdcardmap[foffset++] = value >> i;
-        sdcardmap[foffset++] = value >> (i + 8);
+        *cfptr++ = value >> i;
+        *cfptr++ = value >> (i + 8);
       }
     }
   }
